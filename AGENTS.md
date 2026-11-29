@@ -82,6 +82,7 @@ Body with the argument. The link goes here, in the middle:
 | memory lines gone stale (dead or moved path, aged file, `stale_after`, `superseded_by`; measures, never edits; `NOT_VERIFIED` is never OK) | `python3 tools/stale.py` · `--gate` · `--json` · `--threshold N` |
 | which corrections repeat something the memory already said (reads `memory/observations.md`; lexical candidates, not a verdict) | `python3 tools/repeat.py` |
 | a synthetic vault of N notes, and time and memory of every tool on it | `python3 tools/synth.py <dir> --notes 5000` · `python3 tools/bench.py --sizes 1000 5000 10000` |
+| before `git worktree remove --force`: what would be lost, and one command to save each thing (read-only; ignored files included; `UNREADABLE` and `NOT-A-WORKTREE` are never SAFE) | `python3 tools/worktree_check.py <worktree>` · `--scan --repo <path>` · `--base <branch>` · `--json` · noise: `--noise-dir` `--noise-file` `--noise-suffix` `--no-default-noise` |
 | turn a chat export into notes in `vault/inbox/chats/` | `python3 tools/import_chats.py <conversations.json or export.zip>` |
 | check that the command tables above cite only flags the scripts really have (reads the scripts without running them) | `python3 tools/flags.py --tables` · `python3 tools/flags.py <script.py>` |
 | create a project (root, index row, checks) | `python3 tools/new_project.py <name> --target "<sentence>" [--dry-run]` |

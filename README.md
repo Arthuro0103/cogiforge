@@ -213,6 +213,7 @@ This is the foundation under the workbench. It is deliberately small and runs on
 ![The memory gate judges each line an agent writes to vault/memory: a plain entry passes with a warning, a hidden character and a phrase missing from its cited note are both blocked.](assets/memory-gate.svg)
 
 - **Stale memory** (`tools/stale.py`). Reports memory lines whose cited file is gone or moved, whose file changed a lot since the entry date, or that carry `stale_after:` or `superseded_by:`. It measures and decides nothing; `--gate` turns a finding into exit 1.
+- **Before removing a worktree** (`tools/worktree_check.py`). `git status` does not show ignored files, and `git worktree remove --force` deletes them without a word. This answers whether the removal loses anything; the details are in [Removing a worktree without losing work](#removing-a-worktree-without-losing-work).
 - **Recall** (`tools/recall.py`). Does a new session still find what the memory says? `--static` reads the disk and uses no model; `--run "<cmd>"` asks a model the bank's questions, with a positive control (a fact surely in the memory) and a negative control (a question the memory cannot answer). A missed positive control is `NOT_VERIFIED`, never "0 of N".
 - **Rules in sync** (`tests/test_agents_md.py`). Compares the numbered rules of `CLAUDE.md` and `AGENTS.md` and fails when they drift apart.
 - **Per-session budget** (`core/budget.py`). Counts the bytes a session loads before any work, `@` imports and skill descriptions included, and blocks a commit that grows a loaded file while the context is over its ceiling (32 KB every session, 48 KB when a project is opened). Measured on the empty skeleton: 17,149 bytes, 54% of the ceiling.
@@ -220,6 +221,48 @@ This is the foundation under the workbench. It is deliberately small and runs on
 
 The hook can be bypassed on purpose with `git commit --no-verify`. Every rule here comes from a real,
 dated failure, and each one has a test that fails without it: see [WHY.md](WHY.md).
+
+## Removing a worktree without losing work
+
+Agent tools create git worktrees by the dozen, and cleaning them up is where work disappears. Ask first:
+
+```sh
+python3 tools/worktree_check.py ../my-worktree               # one worktree
+python3 tools/worktree_check.py --scan --repo ~/my-repo      # every linked worktree of a repository
+```
+
+Each path gets one answer, and every loss comes with a one-line command that saves it. The tool only reads: it
+never writes to the repository, never runs `git fetch` and never removes anything. It needs git 2.39 or newer; in
+a partial clone, an older git may still download missing objects.
+
+| Answer | Meaning |
+|---|---|
+| `SAFE` | none of the losses below was found |
+| `LOSES` | uncommitted or untracked files (also changes hidden by `assume-unchanged` or `skip-worktree`); ignored files; a repository nested inside; commits neither on the main branch nor on any remote; a detached HEAD with commits no ref reaches; a stash tied to the worktree; an unfinished merge, rebase, am, cherry-pick or revert |
+| `UNREADABLE` | it could not be measured, or only in part (for example, a worktree with submodules). Never read it as safe |
+| `NOT-A-WORKTREE` | a plain folder or a subfolder: nothing was measured |
+
+Exit code: `0` nothing lost, `1` something would be lost, `2` wrong usage, `3` at least one path was not verified
+(or `--scan` found no linked worktree).
+
+- **Main branch:** `--base`, or else local `main`, local `master`, `origin/HEAD`. A commit whose exact patch is
+  already on it (a cherry-pick) does not count. Remote branches count as the repository last saw them.
+- **Tied stash:** git does not record which worktree made a stash, so one is tied when it was made on the
+  worktree's branch or on top of a commit that exists only there, and no branch, tag or remote keeps it. The removal
+  keeps the stash but takes away the place it was made for. Other stashes are only mentioned.
+- **Not seen:** commits reachable only through the worktree's reflog or its private refs.
+
+Some files can be rebuilt, so losing them is not a loss. These are the defaults, matched by exact name:
+
+| Noise | Names | Counts as noise when |
+|---|---|---|
+| folders | `.godot` `build` `node_modules` `__pycache__` `.venv` `.pytest_cache` | git ignores the file |
+| files | `.DS_Store` `.tempos.tsv` `build_info.txt` | git ignores the file |
+| endings | `.import` `.uid` `.translation` | git does not track the file |
+
+A tracked file with uncommitted changes is always a loss. **Check the list against your project**: if your
+`build/` holds something you cannot rebuild, start from an empty list with `--no-default-noise`. Add your own names
+with `--noise-dir`, `--noise-file` and `--noise-suffix` (each can be repeated).
 
 ## What is verified, and what is not
 
