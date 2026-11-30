@@ -535,6 +535,7 @@ def test_a_path_that_is_not_a_folder_is_unreadable(tmp_path, make, phrase):
 
 
 def test_a_worktree_whose_git_data_is_gone_is_unreadable(wt):
+    (wt / ".git").unlink()  # Windows marks it hidden, and a hidden file cannot be opened for writing
     (wt / ".git").write_text("gitdir: /does/not/exist\n")
     assert w.examine(wt)["state"] == w.UNREADABLE
 
