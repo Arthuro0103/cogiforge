@@ -27,7 +27,8 @@ def own_git(tmp_path, monkeypatch):
                       "[protocol \"file\"]\n\tallow = always\n", encoding="utf-8")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    for name in (*w.REPO_ENV, "GIT_OPTIONAL_LOCKS", "XDG_CONFIG_HOME"):
+    numbered = [n for n in os.environ if n.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]
+    for name in (*w.REPO_ENV, *numbered, "GIT_OPTIONAL_LOCKS", "XDG_CONFIG_HOME"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -189,6 +190,78 @@ def test_submodules_are_never_safe(tmp_path, repo, wt):
     assert cli(wt).returncode == 3
 
 
+@pytest.mark.parametrize("gitmodules", [True, False])
+@pytest.mark.parametrize("flagged", [False, True])
+def test_content_in_the_folder_of_a_submodule_not_initialized_is_lost(repo, wt, gitmodules, flagged):
+    g(wt, "update-index", "--add", "--cacheinfo", f"160000,{g(wt, 'rev-parse', 'HEAD')},vendor/lib")
+    if gitmodules:
+        put(wt, ".gitmodules", '[submodule "vendor/lib"]\n\tpath = vendor/lib\n\turl = ../lib\n')
+        g(wt, "add", ".gitmodules")
+    (wt / "vendor" / "lib").mkdir(parents=True)
+    g(wt, "commit", "-q", "-m", "gitlink")
+    g(repo, "merge", "-q", "work")
+    assert kinds(wt) == []  # the empty folder of a submodule holds nothing
+    if flagged:  # with this flag, git status does not even show a file that took the place of the folder
+        g(wt, "update-index", "--skip-worktree", "vendor/lib")
+        (wt / "vendor" / "lib").rmdir()
+        put(wt, "vendor/lib", "only copy")
+    else:
+        put(wt, "vendor/lib/only copy")
+    assert g(wt, "status", "--porcelain") == ""  # the reason this check exists
+    assert kinds(wt) == ["submodule-files"]
+    assert losses(wt)["submodule-files"]["detail"].endswith("e.g. vendor/lib")
+    assert cli(wt).returncode == 1
+
+
+def inner_repository(folder):
+    folder.mkdir(parents=True)
+    g(folder, "init", "-q")
+    commit(folder, "work.txt")
+
+
+@pytest.mark.parametrize("shape", ["repository", "commits only", "git file", "broken .git folder", "nothing but .git"])
+@pytest.mark.parametrize("where", ["build/engine-fork", "node_modules/a/engine-fork", "plain/engine.import"])
+def test_a_folder_with_its_own_git_is_never_noise(repo, wt, shape, where):
+    ignore(repo, "build/")
+    inner = wt / where
+    if shape == "repository":
+        inner_repository(inner)
+    elif shape == "commits only":
+        inner.mkdir(parents=True)
+        g(inner, "init", "-q")
+        g(inner, "commit", "-q", "--allow-empty", "-m", "only here")
+    elif shape == "git file":
+        put(inner, ".git", "gitdir: /does/not/exist\n")
+        put(inner, "only copy")
+    elif shape == "broken .git folder":
+        put(inner, ".git/only copy")
+        put(inner, "work.txt")
+    else:
+        put(inner, ".git/only copy")
+    r = w.examine(wt)
+    assert [item["kind"] for item in r["losses"]] == ["nested-repo"] and r["state"] == w.LOSES, r
+    assert r["losses"][0]["detail"] == f"1 repositor(ies) inside the worktree, e.g. {where}/"
+    assert r["notes"] == []  # nothing of it was counted as noise
+    assert cli(wt).returncode == 1
+
+
+def test_a_repository_inside_a_folder_of_tracked_files_is_lost(repo, wt):
+    commit(wt, "lib/f.txt")
+    g(repo, "merge", "-q", "work")
+    g(wt / "lib", "init", "-q")
+    g(wt / "lib", "add", "f.txt")
+    g(wt / "lib", "commit", "-q", "-m", "history only here")
+    assert g(wt, "status", "--porcelain", "--ignored") == ""
+    assert kinds(wt) == ["nested-repo"]
+    put(wt, "lib/f.txt", "changed")
+    assert kinds(wt) == ["uncommitted", "nested-repo"]
+
+
+def test_a_walk_that_cannot_read_is_not_silent(tmp_path):
+    with pytest.raises(OSError):
+        w.nested_repositories(tmp_path / "gone")
+
+
 # ---- noise
 
 @pytest.mark.parametrize("rel", [
@@ -281,30 +354,57 @@ def test_commits_on_a_remote_are_not_lost(tmp_path, repo, wt):
 
 
 @pytest.mark.parametrize("content", ["new\n", b"\x00\x01\x02", ""])
-def test_the_same_patch_already_on_main_is_not_lost(repo, wt, content):
+def test_a_copy_of_the_commit_on_main_does_not_make_it_saved(repo, wt, content):
     commit(repo, "other.txt")  # main moved, so the cherry-pick gets another id
-    commit(wt, "b.bin", content, "mine")
-    assert kinds(wt) == ["commits"]
+    sha = commit(wt, "b.bin", content, "mine")
     g(repo, "cherry-pick", "work")
-    assert kinds(wt) == []
-
-
-@pytest.mark.parametrize("mine, theirs", [("k:\n  v: 1\n", "k:\nv: 1\n"), (b"\x00\x01", b"\x00\x02")])
-def test_a_patch_that_differs_in_whitespace_or_bytes_is_lost(repo, wt, mine, theirs):
-    commit(wt, "b.bin", mine)
-    commit(repo, "b.bin", theirs)
     assert kinds(wt) == ["commits"]
+    assert losses(wt)["commits"]["detail"] == f"1 commit(s) neither on main nor on any remote, e.g. {sha[:12]}"
 
 
-def test_a_patch_that_differs_only_in_the_file_mode_is_lost(repo, wt):
-    commit(repo, "other.txt")
-    put(wt, "run.sh")
-    g(wt, "add", "run.sh")
-    g(wt, "update-index", "--chmod=+x", "run.sh")
-    g(wt, "commit", "-q", "-m", "executable")
-    (wt / "run.sh").chmod(0o755)
-    commit(repo, "run.sh")
-    assert "commits" in kinds(wt)
+BLOCK = "".join(f"{word}\n" for word in ("alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"))
+
+
+def edited_elsewhere(repo, wt, base, mine, theirs):
+    """The worktree and main change the same file, each in its own way."""
+    commit(repo, "data.txt", base)
+    g(wt, "merge", "-q", "main")
+    commit(wt, "data.txt", mine, "mine")
+    commit(repo, "data.txt", theirs, "theirs")
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_the_same_lines_changed_in_another_place_are_another_change(repo, wt, detached):
+    if detached:
+        g(wt, "checkout", "-q", "--detach")
+        commit(repo, "data.txt", "")
+        g(wt, "merge", "-q", "main")
+    base = BLOCK + "middle\n" + BLOCK
+    changed = BLOCK.replace("delta", "DELTA")
+    edited_elsewhere(repo, wt, base, changed + "middle\n" + BLOCK, BLOCK + "middle\n" + changed)
+    assert "commits" in kinds(wt) and cli(wt).returncode == 1
+
+
+CONTEXT_SETTINGS = {
+    "diff options": {"GIT_DIFF_OPTS": "-u0"},
+    "inline config": {"GIT_CONFIG_PARAMETERS": "'diff.context'='0'"},
+    "counted config": {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "diff.context", "GIT_CONFIG_VALUE_0": "0"},
+    "repository config": {},
+}
+
+
+@pytest.mark.parametrize("setting", CONTEXT_SETTINGS)
+def test_no_diff_context_setting_makes_a_commit_saved(repo, wt, monkeypatch, setting):
+    lines = [f"line {n}\n" for n in range(30)]
+    mine, theirs = list(lines), list(lines)
+    mine.insert(5, "added\n")
+    theirs.insert(20, "added\n")
+    edited_elsewhere(repo, wt, "".join(lines), "".join(mine), "".join(theirs))
+    if setting == "repository config":
+        g(repo, "config", "diff.context", "0")
+    for name, value in CONTEXT_SETTINGS[setting].items():
+        monkeypatch.setenv(name, value)
+    assert "commits" in kinds(wt) and cli(wt).returncode == 1
 
 
 def test_an_empty_commit_is_lost(repo, wt):
@@ -313,13 +413,13 @@ def test_an_empty_commit_is_lost(repo, wt):
     assert kinds(wt) == ["commits"]
 
 
-def test_a_merge_resolved_by_hand_is_lost_even_when_its_parents_landed(repo, wt):
+def test_a_merge_resolved_by_hand_is_lost(repo, wt):
     commit(wt, "a.txt", "theirs\n")
     commit(repo, "a.txt", "ours\n")
     g(wt, "merge", "main", ok=(1,))
     put(wt, "a.txt", "resolved by hand\n")
     g(wt, "commit", "-q", "-am", "merge")
-    g(repo, "cherry-pick", "-X", "theirs", "work~1")  # the other parent's patch is on main in another shape
+    g(repo, "cherry-pick", "-X", "theirs", "work~1")  # the other parent's change is on main in another shape
     assert kinds(wt) == ["commits"]
 
 
@@ -390,6 +490,15 @@ def test_a_stash_made_on_the_worktree_branch_is_lost(wt, extra):
     assert kinds(wt) == ["stash"]
 
 
+@pytest.mark.parametrize("encoding", ["ISO-8859-1", "UTF-16"])
+def test_the_log_encoding_does_not_hide_a_stash(repo, tmp_path, encoding):
+    path = tmp_path / "accented"
+    g(repo, "worktree", "add", "-q", "-b", "caf\u00e9", str(path))
+    stash(path)
+    g(repo, "config", "i18n.logOutputEncoding", encoding)
+    assert kinds(path) == ["stash"]
+
+
 def test_a_stash_of_another_branch_is_only_a_note(repo, wt):
     g(repo, "checkout", "-q", "-b", "work-2")  # starts like "work", is another branch
     stash(repo)
@@ -412,7 +521,7 @@ def test_a_stash_a_branch_keeps_is_not_lost(wt):
 
 # ---- operations in progress
 
-@pytest.mark.parametrize("operation", ["merge", "rebase", "cherry-pick", "revert", "am"])
+@pytest.mark.parametrize("operation", ["merge", "rebase", "rebase --apply", "cherry-pick", "revert", "am"])
 def test_an_unfinished_operation_is_lost(tmp_path, repo, wt, operation):
     first = commit(wt, "a.txt", "mine\n")
     commit(wt, "a.txt", "mine again\n")
@@ -425,7 +534,8 @@ def test_an_unfinished_operation_is_lost(tmp_path, repo, wt, operation):
         patch = put(tmp_path, "p.patch", g(repo, "format-patch", "-1", "main", "--stdout") + "\n")
         g(wt, "am", str(patch), ok=(1, 128))
     else:
-        g(wt, operation, "main", ok=(1,))
+        g(wt, *operation.split(), "main", ok=(1,))
+    operation = operation.split()[0]
     item = losses(wt)["operation"]
     assert item["detail"] == f"unfinished {operation}"
     assert f" {operation} --continue" in item["save"]
@@ -463,11 +573,13 @@ def test_the_archive_commands_hold_the_files(tmp_path, repo, wt):
     put(inner, "work.txt")
     g(wt, "update-index", "--assume-unchanged", "a.txt")
     put(wt, "a.txt", "hidden change\n")
+    g(wt, "update-index", "--add", "--cacheinfo", f"160000,{g(wt, 'rev-parse', 'HEAD')},vendor/lib")
+    put(wt, "vendor/lib/only copy")
     found = losses(wt)
     for kind, member in (("ignored", "secret/only copy.bin"), ("nested-repo", "inner repo/work.txt"),
-                         ("hidden", "a.txt")):
+                         ("hidden", "a.txt"), ("submodule-files", "vendor/lib/only copy")):
         sh(found[kind]["save"])
-        archive = tmp_path / f"wt.{kind.removesuffix('-repo')}.tar.gz"
+        archive = tmp_path / f"wt.{kind.split('-')[0]}.tar.gz"
         with tarfile.open(archive) as tar:
             assert member in tar.getnames(), (kind, tar.getnames())
 
@@ -485,7 +597,7 @@ def not_measured(path, phrase):
     r = w.examine(path)
     assert r["state"] == w.NOT_A_WORKTREE and phrase in r["reason"] and r["losses"] == [] and r["notes"] == []
     out = cli(path)
-    assert out.returncode == 3, out.stdout + out.stderr
+    assert out.returncode == 2, out.stdout + out.stderr
     assert out.stdout.startswith(f"NOT-A-WORKTREE  {path}\n")
     assert "save:" not in out.stdout and "0 SAFE" in out.stdout
 
@@ -565,9 +677,21 @@ def test_an_answer_of_git_in_an_unknown_form_is_unreadable(wt, monkeypatch):
     assert r["state"] == w.UNREADABLE and [item["kind"] for item in r["losses"]] == ["uncommitted"]
 
 
-def test_the_main_checkout_is_measured_and_called_what_it_is(repo):
-    r = w.examine(repo)
-    assert r["state"] == w.SAFE and "main checkout" in r["notes"][0]
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("dirty", [False, True])
+def test_the_main_checkout_is_not_a_worktree(repo, tmp_path, linked, dirty):
+    if linked:
+        g(repo, "worktree", "add", "-q", "-b", "other", str(tmp_path / "other"))
+    if dirty:
+        put(repo, "new.txt")
+    not_measured(repo, "the main checkout of a repository")
+
+
+def test_a_repository_with_its_git_data_elsewhere_is_not_a_worktree(tmp_path):
+    path = tmp_path / "solo"
+    g(tmp_path, "init", "-q", f"--separate-git-dir={tmp_path / 'store'}", str(path))
+    commit(path, "a.txt")
+    not_measured(path, "the main checkout of a repository")
 
 
 # ---- paths
@@ -632,6 +756,13 @@ def test_scan_not_verified_wins_over_lost(repo, wt, tmp_path):
     assert out.returncode == 3 and "UNREADABLE" in out.stdout and "LOSES" in out.stdout
 
 
+def test_exit_code_order():
+    states = lambda *names: w.exit_code([{"state": n} for n in names])
+    assert states(w.SAFE) == 0 and states(w.SAFE, w.LOSES) == 1
+    assert states(w.LOSES, w.NOT_A_WORKTREE) == 2 and states(w.NOT_A_WORKTREE, w.UNREADABLE, w.LOSES) == 3
+    assert states() == 3
+
+
 def test_scan_of_a_worktree_that_lost_its_git_file_does_not_measure_the_parent(repo):
     path = repo / "secret" / "agent"
     g(repo, "worktree", "add", "-q", "-b", "orphan", str(path))
@@ -639,14 +770,22 @@ def test_scan_of_a_worktree_that_lost_its_git_file_does_not_measure_the_parent(r
     (r,) = w.scan(repo)
     assert r["state"] == w.NOT_A_WORKTREE and r["losses"] == []
     assert "git still lists this path" in r["notes"][0]
-    assert cli("--scan", "--repo", repo).returncode == 3
+    assert cli("--scan", "--repo", repo).returncode == 2
 
 
-def test_scan_of_a_path_taken_over_by_another_repository_is_unreadable(repo, wt):
+@pytest.mark.parametrize("taken_by", ["its own repository", "a worktree of another repository"])
+def test_scan_of_a_path_taken_over_by_another_repository_is_unreadable(repo, wt, tmp_path, taken_by):
     shutil.rmtree(wt)
-    wt.mkdir()
-    g(wt, "init", "-q")
-    commit(wt, "a.txt")
+    if taken_by == "its own repository":
+        wt.mkdir()
+        g(wt, "init", "-q")
+        commit(wt, "a.txt")
+    else:
+        other = tmp_path / "other"
+        other.mkdir()
+        g(other, "init", "-q")
+        commit(other, "a.txt")
+        g(other, "worktree", "add", "-q", "-b", "theirs", str(wt))
     (r,) = w.scan(repo)
     assert r["state"] == w.UNREADABLE and "another repository" in r["reason"]
 
@@ -724,3 +863,34 @@ def test_optional_locks_are_off_for_every_git_call(wt, monkeypatch):
     monkeypatch.setattr(w.subprocess, "run", spy)
     assert w.examine(wt)["state"] == w.SAFE and seen
     assert {(e["GIT_OPTIONAL_LOCKS"], e["GIT_NO_LAZY_FETCH"]) for e in seen} == {("0", "1")}
+
+
+def environments(monkeypatch, wt):
+    """The environment of every git call made to examine `wt`."""
+    seen, real = [], subprocess.run
+
+    def spy(args, **kw):
+        seen.append(kw["env"])
+        return real(args, **kw)
+
+    monkeypatch.setattr(w.subprocess, "run", spy)
+    assert w.examine(wt)["state"] == w.SAFE and seen
+    return seen
+
+
+@pytest.mark.parametrize("name, value", [
+    ("GIT_DIFF_OPTS", "-u0"), ("GIT_CONFIG_PARAMETERS", "'diff.context'='0'"), ("GIT_CONFIG_COUNT", "1"),
+    ("GIT_CONFIG_KEY_0", "diff.context"), ("GIT_CONFIG_VALUE_0", "0"),
+])
+def test_settings_of_the_shell_do_not_reach_git(wt, monkeypatch, name, value):
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "diff.context")  # a count without its pair is an error for git
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "0")
+    monkeypatch.setenv(name, value)
+    assert [e for e in environments(monkeypatch, wt) if name in e] == []
+
+
+def test_git_always_answers_in_the_c_locale(wt, monkeypatch):
+    """Some messages of git are read to tell the answers apart; a translated git would change them."""
+    monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+    monkeypatch.setenv("LANGUAGE", "de")
+    assert {e["LC_ALL"] for e in environments(monkeypatch, wt)} == {"C"}

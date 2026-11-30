@@ -12,15 +12,17 @@ States (NOT-A-WORKTREE and UNREADABLE are never SAFE):
   SAFE            none of the losses below was found
   LOSES           something would be lost; each loss comes with one command that saves it
   UNREADABLE      it could not be measured, or only in part (the losses that were found are still listed)
-  NOT-A-WORKTREE  the path is not the root of a work tree (a plain folder, a subfolder): nothing was measured
+  NOT-A-WORKTREE  the path is not the root of a linked worktree (a plain folder, a subfolder, the main checkout of a
+                  repository): nothing was measured. Deleting a main checkout deletes the repository
 
 Losses:
   uncommitted  changed, staged or untracked files
   hidden       changed files that `git status` skips (assume-unchanged, skip-worktree)
-  nested-repo  an untracked repository inside the worktree (`git add` would not save its contents)
+  nested-repo  a folder with its own `.git` (folder or file) anywhere inside, noise folders included
+  submodule-files  something in the folder of a submodule that is not initialized: `git status` does not show it
   ignored      ignored files: the removal deletes them
-  commits      commits of HEAD that are neither on the main branch nor on any remote. A commit whose exact patch
-               (whitespace and file mode included) is already on the main branch does not count
+  commits      commits of HEAD that neither the main branch nor any remote reaches. A cherry-picked, rebased or
+               squashed copy on the main branch does not change that: equal patches do not prove equal changes
   detached     detached HEAD with commits that no branch, tag or remote reaches
   stash        a stash made on this worktree's branch, or on top of a commit that exists only here, that no branch,
                tag or remote keeps. Git does not record which worktree made a stash, so these two links are all there is.
@@ -31,18 +33,28 @@ Noise (never a loss). The defaults, all matched by exact, case-sensitive name:
   folders   .godot build node_modules __pycache__ .venv .pytest_cache        only when git ignores the file
   files     .DS_Store .tempos.tsv build_info.txt                             only when git ignores the file
   endings   .import .uid .translation                                        only when git does not track the file
-A tracked file with uncommitted changes is always a loss. Check that the defaults hold for your project: add names
-with the --noise-* flags (repeatable), or start from an empty list with --no-default-noise.
+A tracked file with uncommitted changes is always a loss, and so is a folder with its own `.git`. Godot 4 projects
+normally track `.import` and `.uid` files, so those endings only skip the ones git does not track. Check that the
+defaults hold for your project: add names with the --noise-* flags (repeatable), or start from an empty list with
+--no-default-noise.
 
 The main branch is --base, or the first of: local `main`, local `master`, `origin/HEAD`.
-It never writes to the repository (GIT_OPTIONAL_LOCKS=0) and never runs `git fetch`: a remote branch counts as the
-repository last saw it. Needs git 2.39 or newer; in a partial clone, an older git may still download missing objects.
+It writes nothing itself (GIT_OPTIONAL_LOCKS=0) and never runs `git fetch`: a remote branch counts as the repository
+last saw it. Inherited variables that point git at another repository or change its settings (GIT_DIR, GIT_DIFF_OPTS,
+GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT and its keys, ...) are dropped. Needs git 2.39 or newer; in a partial clone,
+an older git may still download missing objects.
 
-Not seen: commits reachable only through this worktree's reflog or its private refs (refs/worktree/, refs/bisect/).
+Limits:
+  - `git status` runs the clean filters of the repository. A filter such as git-lfs may write under `.git/lfs`, and
+    a change that a filter strips from a file is not seen.
+  - commits reachable only through this worktree's reflog or its private refs (refs/worktree/, refs/bisect/) are not
+    seen.
+  - a bare repository (no `.git` inside) is not recognized as one: in a noise folder it is noise.
+
 `--scan` skips the main checkout, which `git worktree remove` refuses.
 
-rc: 0 nothing lost · 1 something would be lost · 2 usage · 3 at least one path was not verified (UNREADABLE,
-NOT-A-WORKTREE, or no linked worktree to scan). Not verified wins over lost.
+rc: 0 nothing lost · 1 something would be lost · 2 a path is not a linked worktree, or wrong usage · 3 not verified
+(UNREADABLE, or no linked worktree to scan). With several paths: 3 wins over 2, and 2 over 1.
 """
 from __future__ import annotations
 
@@ -57,15 +69,14 @@ from pathlib import Path
 from typing import NamedTuple
 
 SAFE, LOSES, UNREADABLE, NOT_A_WORKTREE = "SAFE", "LOSES", "UNREADABLE", "NOT-A-WORKTREE"
-# Inherited from a hook, these win over `-C` and make git answer about another repository.
+# Inherited from a hook or a shell. The first ones win over `-C` and make git answer about another repository; the last
+# three, and the numbered ones below, change the settings or the diffs git works with.
 REPO_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE")
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+            "GIT_DIFF_OPTS", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+ENV_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
 OPERATIONS = (("MERGE_HEAD", "merge"), ("rebase-merge", "rebase"), ("rebase-apply/applying", "am"),
               ("rebase-apply", "rebase"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert"))
-# one patch per commit, in a form that no user setting can change
-PATCH_LOG = ("log", "--no-merges", "-p", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv",
-             "--no-color", "--no-show-signature", "--no-notes", "--src-prefix=a/", "--dst-prefix=b/",
-             "--submodule=short", "--format=commit %H")
 
 
 class Noise(NamedTuple):
@@ -88,13 +99,13 @@ class NotAWorktree(Unreadable):
     """The path exists but is not the root of a work tree: measuring it would measure something else."""
 
 
-def run_git(cwd, *args, ok=(0,), data=None) -> subprocess.CompletedProcess:
-    env = {k: v for k, v in os.environ.items() if k not in REPO_ENV}
+def run_git(cwd, *args, ok=(0,)) -> subprocess.CompletedProcess:
+    env = {k: v for k, v in os.environ.items() if k not in REPO_ENV and not k.startswith(ENV_PREFIXES)}
     # LC_ALL=C: some messages of git are read below. No lazy fetch: a partial clone must not download and write.
     env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", LC_ALL="C")
     try:
         r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(cwd), *args],
-                           input=data, capture_output=True, env=env)
+                           capture_output=True, env=env)
     except OSError as e:
         raise Unreadable(f"could not run git: {e}") from e
     if r.returncode not in ok:
@@ -170,6 +181,23 @@ def is_noise(mark: str, path: str, noise: Noise) -> bool:
     return known_file or any(p in noise.dirs for p in folders)
 
 
+def stop(error: OSError):
+    raise error
+
+
+def nested_repositories(wt: Path) -> list[str]:
+    """Every folder under `wt` that has its own `.git`, as `a/b/`. Read from the disk: `git status` does not show a
+    repository inside a folder of tracked files, nor a `.git` it cannot make sense of."""
+    top, found = str(wt), []
+    for folder, folders, files in os.walk(top, onerror=stop):
+        if folder != top and (".git" in folders or ".git" in files):
+            found.append(Path(os.path.relpath(folder, top)).as_posix() + "/")
+            folders.clear()  # saving this folder saves what is inside it
+        elif ".git" in folders:
+            folders.remove(".git")
+    return sorted(found)
+
+
 def tree_losses(wt: Path, noise: Noise) -> tuple[list, list]:
     """(losses, notes) of the files in the folder."""
     r = run_git(wt, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--ignored",
@@ -177,17 +205,18 @@ def tree_losses(wt: Path, noise: Noise) -> tuple[list, list]:
     warnings = r.stderr.decode("utf-8", "replace")
     if "could not open" in warnings:  # git exits 0 and leaves the folder out of the answer
         raise Unreadable(f"git could not read part of the folder: {warnings.strip()[:300]}")
-    changed, nested, ignored, skipped = [], [], [], []
+    nested = nested_repositories(wt)
+    changed, ignored, skipped = [], [], []
     for entry in os.fsdecode(r.stdout).split("\0"):
         if not entry:
             continue
         mark, path = entry[:2], entry[3:]
+        if mark in ("??", "!!") and path.startswith(tuple(nested)):
+            continue  # part of a repository inside: reported as that, and never noise
         if is_noise(mark, path, noise):
             skipped.append(path)
         elif mark == "!!":
             ignored.append(path)
-        elif mark == "??" and path.endswith("/"):  # with every untracked file listed, only a repository stays a folder
-            nested.append(path)
         else:
             changed.append(path)
     at, losses = f"git -C {q(wt)}", []
@@ -195,7 +224,7 @@ def tree_losses(wt: Path, noise: Noise) -> tuple[list, list]:
         losses.append(loss("uncommitted", counted(changed, "file(s) changed or untracked"),
                            f"{at} add -A && {at} commit -m 'wip: saved before removing the worktree'"))
     if nested:
-        losses.append(loss("nested-repo", counted(nested, "untracked repositor(ies) inside the worktree"),
+        losses.append(loss("nested-repo", counted(nested, "repositor(ies) inside the worktree"),
                            f"tar -C {q(wt)} -czf {beside(wt, 'nested.tar.gz')} -- {' '.join(map(q, nested))}"))
     if ignored:
         losses.append(loss("ignored", counted(ignored, "ignored path(s) that the removal deletes"),
@@ -216,9 +245,16 @@ def differs(wt: Path, path: str, blob: str) -> bool:
     return line(wt, "hash-object", f"--path={path}", "--", path) != blob
 
 
-def index_losses(wt: Path, gitdir: Path, linked: bool) -> tuple[list, list]:
+def occupied(folder: Path) -> bool:
+    """Is there anything where a submodule goes, other than nothing or an empty folder?"""
+    if folder.is_symlink() or not folder.is_dir():
+        return os.path.lexists(folder)
+    return any(folder.iterdir())
+
+
+def index_losses(wt: Path, gitdir: Path) -> tuple[list, list]:
     """(losses, reasons not verified) of what `git status` does not tell: hidden changes and submodules."""
-    hidden, submodules = [], []
+    hidden, submodules, unseen = [], [], []
     for entry in git(wt, "ls-files", "--stage", "-v", "-z").split("\0"):
         if not entry:
             continue
@@ -227,24 +263,23 @@ def index_losses(wt: Path, gitdir: Path, linked: bool) -> tuple[list, list]:
         if mode == "160000":
             if os.path.lexists(wt / path / ".git"):
                 submodules.append(path)
+            elif occupied(wt / path):
+                unseen.append(path)
         elif (tag.islower() or tag == "S") and differs(wt, path, blob):
             hidden.append(path)
     losses = []
     if hidden:
         losses.append(loss("hidden", counted(hidden, "changed file(s) that git status skips"),
                            f"tar -C {q(wt)} -czf {beside(wt, 'hidden.tar.gz')} -- {' '.join(map(q, hidden))}"))
+    if unseen:
+        unseen = list(dict.fromkeys(unseen))  # a conflicted entry is listed once per side
+        losses.append(loss("submodule-files", counted(unseen, "submodule folder(s) with content git status hides"),
+                           f"tar -C {q(wt)} -czf {beside(wt, 'submodule.tar.gz')} -- {' '.join(map(q, unseen))}"))
     unverified = []
-    if submodules or (linked and (gitdir / "modules").is_dir()):
+    if submodules or (gitdir / "modules").is_dir():
         what = f" ({submodules[0]})" if submodules else ""
         unverified.append(f"it has submodules{what}, which are not examined: the removal can delete their commits")
     return losses, unverified
-
-
-def patch_ids(wt: Path, revisions: str) -> dict:
-    """{commit: exact patch id} of a range; a commit with an empty patch has no entry."""
-    patches = run_git(wt, *PATCH_LOG, revisions, "--").stdout
-    out = git(wt, "patch-id", "--verbatim", data=patches)
-    return {commit: patch for patch, commit in (row.split() for row in out.splitlines())}
 
 
 def commit_losses(wt: Path, base: str | None) -> tuple[list, set, str]:
@@ -253,33 +288,30 @@ def commit_losses(wt: Path, base: str | None) -> tuple[list, set, str]:
     branch = line(wt, "symbolic-ref", "-q", "HEAD", ok=(0, 1)).removeprefix("refs/heads/")
     head = line(wt, "rev-parse", "--verify", "HEAD")
     at, short, losses = f"git -C {q(wt)}", head[:12], []
-    only_here = set(git(wt, "rev-list", head, "--not", main, "--remotes").split())
-    if only_here:
-        landed = set(patch_ids(wt, f"{head}..{main}").values())
-        mine = patch_ids(wt, f"{main}..{head}")
-        # a merge or an empty commit has no patch id, so it is never taken as already landed
-        unlanded = sorted(c for c in only_here if mine.get(c) not in landed)
-        if unlanded:
-            remotes = git(wt, "remote").splitlines()
-            if remotes:
-                remote = "origin" if "origin" in remotes else remotes[0]
-                target = "HEAD" if branch else f"HEAD:refs/heads/rescue/{short}"
-                save = f"{at} push -u {q(remote)} {target}"
-            else:
-                save = f"{at} bundle create {beside(wt, 'bundle')} HEAD"
-            losses.append(loss("commits", f"{len(unlanded)} commit(s) neither on {name} nor on any remote, "
-                                          f"e.g. {unlanded[0][:12]}", save))
+    # reachability only: an equal patch on the main branch may be another change (same lines elsewhere in a file)
+    unsaved = git(wt, "rev-list", head, "--not", main, "--remotes").split()
+    if unsaved:
+        remotes = git(wt, "remote").splitlines()
+        if remotes:
+            remote = "origin" if "origin" in remotes else remotes[0]
+            target = "HEAD" if branch else f"HEAD:refs/heads/rescue/{short}"
+            save = f"{at} push -u {q(remote)} {target}"
+        else:
+            save = f"{at} bundle create {beside(wt, 'bundle')} HEAD"
+        losses.append(loss("commits", f"{len(unsaved)} commit(s) neither on {name} nor on any remote, "
+                                      f"e.g. {unsaved[0][:12]}", save))
     if not branch:
         unreferenced = git(wt, "rev-list", head, "--not", "--branches", "--tags", "--remotes").split()
         if unreferenced:
             losses.append(loss("detached", f"detached HEAD with {len(unreferenced)} commit(s) that no ref reaches",
                                f"{at} branch rescue/{short} HEAD"))
-    return losses, only_here, branch
+    return losses, set(unsaved), branch
 
 
 def stash_losses(wt: Path, only_here: set, branch: str) -> tuple[list, list]:
     losses, others = [], 0
-    listed = git(wt, "stash", "list", "-z", "--no-show-signature", "--format=%H%x09%P%x09%gs")
+    # the encoding is pinned: i18n.logOutputEncoding would rewrite a branch name inside the subject
+    listed = git(wt, "stash", "list", "-z", "--no-show-signature", "--encoding=UTF-8", "--format=%H%x09%P%x09%gs")
     for row in filter(None, listed.split("\0")):
         stash, parents, subject = row.split("\t", 2)
         if git(wt, "for-each-ref", "--contains", stash, "refs/heads", "refs/tags", "refs/remotes"):
@@ -311,10 +343,9 @@ def examine(path, base: str | None = None, noise: Noise = DEFAULT_NOISE) -> dict
             raise Unreadable("not a folder" if wt.exists() else "the folder does not exist")
         require_root(wt)
         gitdir = Path(line(wt, "rev-parse", "--absolute-git-dir"))
-        linked = not os.path.samefile(gitdir, common_dir(wt))
-        if not linked:
-            notes.append("this is the main checkout, not a linked worktree: `git worktree remove` refuses it, and "
-                         "deleting the folder by hand would delete the repository")
+        if os.path.samefile(gitdir, common_dir(wt)):
+            raise NotAWorktree("not a linked worktree but the main checkout of a repository: `git worktree remove` "
+                               "refuses it, and deleting the folder by hand can delete the repository itself")
         for mark, name in OPERATIONS:
             if (gitdir / mark).exists():
                 losses.append(loss("operation", f"unfinished {name}",
@@ -323,7 +354,7 @@ def examine(path, base: str | None = None, noise: Noise = DEFAULT_NOISE) -> dict
         found, more = tree_losses(wt, noise)
         losses += found
         notes += more
-        found, unverified = index_losses(wt, gitdir, linked)
+        found, unverified = index_losses(wt, gitdir)
         losses += found
         found, only_here, branch = commit_losses(wt, base)
         losses += found
@@ -352,7 +383,8 @@ def scan(repo, base: str | None = None, noise: Noise = DEFAULT_NOISE) -> list[di
     out = []
     for path in paths[1:]:
         r = examine(path, base, noise)
-        if r["state"] in (SAFE, LOSES):
+        # measured, or a repository of its own at that path: is it still ours?
+        if r["state"] in (SAFE, LOSES) or (r["state"] == NOT_A_WORKTREE and os.path.lexists(Path(path) / ".git")):
             try:
                 same = os.path.samefile(common_dir(path), ours)
             except (Unreadable, OSError):
@@ -368,8 +400,10 @@ def scan(repo, base: str | None = None, noise: Noise = DEFAULT_NOISE) -> list[di
 
 def exit_code(results: list[dict]) -> int:
     states = {r["state"] for r in results}
-    if not states or states & {UNREADABLE, NOT_A_WORKTREE}:
+    if not states or UNREADABLE in states:
         return 3
+    if NOT_A_WORKTREE in states:
+        return 2
     return 1 if LOSES in states else 0
 
 
