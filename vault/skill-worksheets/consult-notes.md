@@ -9,8 +9,8 @@ status: in-progress
 
 Answers a practical day-to-day question **only with what your notes say**, citing the note behind each
 claim and its grade of evidence. If the notes do not cover it, it says "your notes do not cover this", and any common
-sense that comes along is **labeled** as common sense. It logs each consultation, so you can measure which notes
-were used for anything.
+sense that comes along is **labeled** as common sense. Each answer that passes the citation check is logged without the question, so you can
+measure which notes were used for anything.
 
 ## The pain it solves
 
@@ -27,8 +27,13 @@ answers from memory, it mixes what you wrote with what it thinks, and you do not
   choice belongs to whoever asks.
 - **Safety stop before anything else**: a real emergency and risk to life go to your country's emergency
   service, before any note. Medication and dose are not decided by notes.
-- **Consultation log**: one line (date, question, notes used, what was missing). A gap that repeats
-  three times becomes an agenda item for a new note, and you decide the agenda.
+- **Consultation log, written by the tool.** `python3 tools/ask.py cite <answer> --log` appends one line to
+  `vault/memory/ask-log.jsonl`: the date and the notes the answer cited, and **never the question**. It writes only when
+  every citation exists, and `search` never writes. The file is in `.gitignore`: it stays on your machine.
+- **What was missing goes in the answer only.** It is not logged, so a gap is not counted for you: if the same gap
+  comes back three times, you notice it and decide on the agenda for a new note.
+- **The number that matters:** which notes were used for something and which never appeared. `tools/usage.py` reads
+  the log and counts a note cited by an answer as used.
 
 ## What belongs to the author, and what is method
 
@@ -37,7 +42,7 @@ answers from memory, it mixes what you wrote with what it thinks, and you do not
 | their notes and the areas they cover | a claim only with a note beside it |
 | their health topics and what they take | say "does not cover" instead of inventing |
 | the exact format of the evidence field | label common sense and grade of evidence |
-| the search order across their folders | log the consultation and count the gap |
+| the search order across their folders | log date and notes cited, never the question, and count the notes that never appear |
 
 ## What it costs
 
