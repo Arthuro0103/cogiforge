@@ -894,3 +894,189 @@ def test_git_always_answers_in_the_c_locale(wt, monkeypatch):
     monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
     monkeypatch.setenv("LANGUAGE", "de")
     assert {e["LC_ALL"] for e in environments(monkeypatch, wt)} == {"C"}
+
+
+# ---- what lives only in the git data of the worktree, and what git must not be allowed to run or fetch
+
+def object_id(cwd, rev):
+    return g(cwd, "rev-parse", rev)
+
+
+@pytest.mark.parametrize("ref", ["refs/worktree/kept", "refs/bisect/bad", "refs/rewritten/x",
+                                 "refs/worktree/with nbsp"])
+def test_a_commit_only_a_ref_of_the_worktree_keeps_is_lost(wt, ref):
+    """These refs live in the git data of the worktree: removing the worktree deletes them, and the commit with them."""
+    commit(wt, "n.txt")
+    g(wt, "update-ref", ref, "HEAD")
+    g(wt, "reset", "-q", "--hard", "HEAD~1")
+    assert (Path(g(wt, "rev-parse", "--absolute-git-dir")) / ref).is_file()  # the premise
+    assert kinds(wt) == ["worktree-ref"]
+    save = w.examine(wt)["losses"][0]["save"]
+    sh(save)  # the save command works, and the removal is then safe
+    assert kinds(wt) == []
+    assert g(wt, "rev-parse", "tags/rescue/" + ref.removeprefix("refs/") + "-" + g(wt, "rev-parse", ref)[:8]) == g(wt, "rev-parse", ref)
+    assert subprocess.run(["sh", "-c", save], capture_output=True).returncode != 0  # a second run does not overwrite
+
+
+@pytest.mark.parametrize("what", ["blob", "tag"])
+def test_an_object_only_a_ref_of_the_worktree_keeps_is_lost(wt, what):
+    """The ref may point at a file or an annotated tag: that object goes away with it."""
+    if what == "blob":
+        oid = subprocess.run(["git", "-C", str(wt), "hash-object", "-w", "--stdin"], input=b"only here\n",
+                             check=True, capture_output=True).stdout.decode().strip()
+    else:
+        g(wt, "tag", "-a", "-m", "text only this tag has", "tmp", "HEAD")
+        oid = object_id(wt, "tmp")
+        g(wt, "tag", "-d", "tmp")
+    g(wt, "update-ref", "refs/worktree/kept", oid)
+    assert kinds(wt) == ["worktree-ref"]
+
+
+@pytest.mark.parametrize("outside", ["branch", "tag", "remote"])
+def test_a_ref_of_the_worktree_whose_commit_is_kept_elsewhere_is_not_a_loss(wt, outside):
+    commit(wt, "n.txt")
+    elsewhere = {"branch": "refs/heads/keeps", "tag": "refs/tags/keeps", "remote": "refs/remotes/origin/keeps"}[outside]
+    g(wt, "update-ref", elsewhere, "HEAD")
+    g(wt, "update-ref", "refs/worktree/kept", "HEAD")
+    g(wt, "reset", "-q", "--hard", "HEAD~1")
+    assert kinds(wt) == []
+
+
+def test_a_ref_of_the_worktree_of_the_main_checkout_is_not_counted_here(repo, wt):
+    """The per-worktree refs of the main checkout live in its own git data: removing this worktree leaves them."""
+    commit(repo, "p.txt")
+    g(repo, "update-ref", "refs/worktree/of-main", "HEAD")
+    g(repo, "reset", "-q", "--hard", "HEAD~1")
+    assert kinds(wt) == []
+
+
+def test_a_bare_repository_in_an_ignored_folder_is_its_own_loss(repo, wt):
+    """git does not see a bare repository as a repository: it lists its files one by one, and noise hides them."""
+    ignore(repo, "build/")
+    bare = wt / "build" / "copy.git"
+    bare.parent.mkdir()
+    g(repo, "clone", "-q", "--bare", str(repo), str(bare))
+    r = w.examine(wt)
+    assert [i["kind"] for i in r["losses"]] == ["nested-repo"] and r["state"] == w.LOSES, r
+    assert r["losses"][0]["detail"].endswith("e.g. build/copy.git/")
+    assert r["notes"] == []
+
+
+def test_a_plain_folder_in_an_ignored_folder_stays_noise(repo, wt):
+    ignore(repo, "build/")
+    put(wt, "build/objects/x.o")
+    put(wt, "build/HEAD")  # two of the three names of a bare repository: refs/ is missing
+    put(wt, "build/other/refs/y")
+    put(wt, "build/other/HEAD")
+    assert kinds(wt) == []
+
+
+# A history that git is told to read differently must not hide a commit that exists only here.
+
+def hidden_history(repo, tmp_path):
+    """A worktree commit, and a main that moved on."""
+    path = tmp_path / "wt2"
+    g(repo, "worktree", "add", "-q", "-b", "other", str(path))
+    commit(path, "w.txt", "only here\n")
+    commit(repo, "m.txt", "main moves\n")
+    return path
+
+
+def test_git_replace_does_not_hide_a_commit(repo, tmp_path):
+    path = hidden_history(repo, tmp_path)
+    g(repo, "replace", "--graft", object_id(repo, "main"), object_id(repo, "main~1"), object_id(path, "HEAD"))
+    assert g(path, "rev-list", "HEAD", "--not", "main") == ""  # the premise: with replace on, nothing is left
+    assert kinds(path) == ["commits"]
+
+
+def test_the_grafts_file_does_not_hide_a_commit(repo, tmp_path):
+    path = hidden_history(repo, tmp_path)
+    (repo / ".git" / "info" / "grafts").write_text(
+        " ".join([object_id(repo, "main"), object_id(repo, "main~1"), object_id(path, "HEAD")]) + "\n")
+    assert kinds(path) == ["commits"]
+
+
+def test_an_inherited_graft_file_does_not_hide_a_commit(repo, tmp_path, monkeypatch):
+    path = hidden_history(repo, tmp_path)
+    grafts = tmp_path / "grafts"
+    grafts.write_text(" ".join([object_id(repo, "main"), object_id(repo, "main~1"), object_id(path, "HEAD")]) + "\n")
+    monkeypatch.setenv("GIT_GRAFT_FILE", str(grafts))
+    assert g(path, "rev-list", "HEAD", "--not", "main") == ""  # the premise
+    assert kinds(path) == ["commits"]
+
+
+def test_a_shallow_clone_still_loses_a_commit_that_exists_only_here(tmp_path):
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    g(origin, "init", "-q")
+    for n in (1, 2, 3):
+        commit(origin, "a.txt", f"{n}\n", f"c{n}")
+    clone = tmp_path / "shallow"
+    g(tmp_path, "clone", "-q", "--depth=1", f"file://{origin}", str(clone))
+    assert g(clone, "rev-parse", "--is-shallow-repository") == "true"  # the premise
+    path = tmp_path / "wt2"
+    g(clone, "worktree", "add", "-q", "-b", "other", str(path))
+    commit(path, "b.txt", "b\n")
+    assert kinds(path) == ["commits"]
+
+
+def test_an_orphan_branch_that_repeats_part_of_main_is_lost(repo, tmp_path):
+    path = tmp_path / "wt2"
+    g(repo, "worktree", "add", "-q", "-b", "other", str(path))
+    g(path, "checkout", "-q", "--orphan", "loose")
+    g(path, "rm", "-q", "-f", ".gitignore")
+    g(path, "commit", "-q", "-m", "only a.txt, the same as main")
+    assert g(path, "merge-base", "main", "HEAD", ok=(1,)) == ""  # the premise: no common ancestor
+    assert kinds(path) == ["commits"]
+
+
+# git must not run what the repository says to run, nor fetch, nor hide its own error.
+
+def test_status_does_not_run_the_fsmonitor_hook_of_the_repository(repo, tmp_path):
+    mark = tmp_path / "mark"
+    hook = tmp_path / "hook.sh"
+    hook.write_text(f"#!/bin/sh\ntouch '{mark}'\n")
+    hook.chmod(0o755)
+    path = tmp_path / "wt2"
+    g(repo, "worktree", "add", "-q", "-b", "other", str(path))
+    g(repo, "config", "core.fsmonitor", str(hook))  # after `worktree add`: its checkout runs the hook too
+    assert w.examine(path)["state"] == w.SAFE
+    assert not mark.exists()
+    g(path, "status")
+    assert mark.exists()  # the premise: the hook runs on a plain status
+
+
+def test_the_stash_list_does_not_run_gpg_and_its_lines_are_not_stashes(repo, tmp_path):
+    mark = tmp_path / "mark"
+    gpg = tmp_path / "gpg.sh"
+    gpg.write_text(f"#!/bin/sh\ntouch '{mark}'\necho 'gpg: one line' >&2\necho 'gpg: another' >&2\nexit 1\n")
+    gpg.chmod(0o755)
+    path = tmp_path / "wt2"
+    g(repo, "worktree", "add", "-q", "-b", "other", str(path))
+    put(repo, "a.txt", "changed\n")
+    g(repo, "stash", "push", "-q")
+    header, message = subprocess.run(["git", "-C", str(repo), "cat-file", "commit", "refs/stash"],
+                                     capture_output=True, text=True, check=True).stdout.split("\n\n", 1)
+    block = "-----BEGIN PGP " + "SIGNATURE-----\n x\n -----END PGP " + "SIGNATURE-----"  # in pieces on purpose
+    signed = subprocess.run(["git", "-C", str(repo), "hash-object", "-t", "commit", "-w", "--stdin"],
+                            input=f"{header}\ngpgsig {block}\n\n{message}".encode(),
+                            capture_output=True, check=True).stdout.decode().strip()
+    g(repo, "stash", "drop", "-q")
+    g(repo, "stash", "store", "-m", "signed", signed)
+    g(repo, "config", "log.showSignature", "true")
+    g(repo, "config", "gpg.program", str(gpg))
+    r = w.examine(path)
+    assert r["state"] == w.SAFE and r["notes"] == ["1 other stash(es) in the repository: the removal keeps them"], r
+    assert not mark.exists()
+    assert len(g(path, "stash", "list").splitlines()) > 1  # the premise: gpg's lines enter a plain list
+    assert mark.exists()
+
+
+def test_the_error_of_git_is_in_the_message(repo, tmp_path):
+    """With a graft file git opens its stderr with a block of hints: cutting the message short hid the cause."""
+    path = tmp_path / "wt2"
+    g(repo, "worktree", "add", "-q", "-b", "other", str(path))
+    head = commit(path, "b.txt")
+    (repo / ".git" / "objects" / head[:2] / head[2:]).unlink()
+    r = w.examine(path)
+    assert r["state"] == w.UNREADABLE and "bad object" in r["reason"], r

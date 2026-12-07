@@ -18,8 +18,11 @@ States (NOT-A-WORKTREE and UNREADABLE are never SAFE):
 Losses:
   uncommitted  changed, staged or untracked files
   hidden       changed files that `git status` skips (assume-unchanged, skip-worktree)
-  nested-repo  a folder with its own `.git` (folder or file) anywhere inside, noise folders included
+  nested-repo  a folder with its own `.git` (folder or file), or the shape of a bare repository, anywhere inside, noise
+               folders included
   submodule-files  something in the folder of a submodule that is not initialized: `git status` does not show it
+  worktree-ref  an object (commit, file, tag) that only a ref in refs/worktree/, refs/bisect/ or refs/rewritten/
+               reaches: those refs live in the git data of the worktree, which the removal deletes
   ignored      ignored files: the removal deletes them
   commits      commits of HEAD that neither the main branch nor any remote reaches. A cherry-picked, rebased or
                squashed copy on the main branch does not change that: equal patches do not prove equal changes
@@ -47,9 +50,11 @@ an older git may still download missing objects.
 Limits:
   - `git status` runs the clean filters of the repository. A filter such as git-lfs may write under `.git/lfs`, and
     a change that a filter strips from a file is not seen.
-  - commits reachable only through this worktree's reflog or its private refs (refs/worktree/, refs/bisect/) are not
-    seen.
-  - a bare repository (no `.git` inside) is not recognized as one: in a noise folder it is noise.
+  - commits reachable only through this worktree's reflog or its pseudo-refs (ORIG_HEAD, FETCH_HEAD) are not seen.
+  - an object kept by a shared ref outside branches, tags and remotes (refs/keep/, refs/notes/) still counts as
+    "worktree-ref" when a ref of this worktree also reaches it: a false LOSES, never a false SAFE.
+  - a bare repository is recognized by its shape (HEAD, objects/ and refs/ together), so a plain folder of that shape,
+    even a tracked one, counts as one (a false LOSES).
 
 `--scan` skips the main checkout, which `git worktree remove` refuses.
 
@@ -102,7 +107,11 @@ class NotAWorktree(Unreadable):
 def run_git(cwd, *args, ok=(0,)) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if k not in REPO_ENV and not k.startswith(ENV_PREFIXES)}
     # LC_ALL=C: some messages of git are read below. No lazy fetch: a partial clone must not download and write.
-    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", LC_ALL="C")
+    # Replace refs and grafts rewrite the history git shows: only the history in the objects counts. GIT_ADVICE=0:
+    # an empty graft file still makes git open its stderr with a block of hints, and the message below would show only
+    # them (GIT_ADVICE needs git 2.46; with an older git the cause can still be cut off).
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_GRAFT_FILE=os.devnull,
+               GIT_ADVICE="0", LC_ALL="C")
     try:
         r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(cwd), *args],
                            capture_output=True, env=env)
@@ -186,11 +195,13 @@ def stop(error: OSError):
 
 
 def nested_repositories(wt: Path) -> list[str]:
-    """Every folder under `wt` that has its own `.git`, as `a/b/`. Read from the disk: `git status` does not show a
-    repository inside a folder of tracked files, nor a `.git` it cannot make sense of."""
+    """Every folder under `wt` that has its own `.git`, or the shape of a bare repository (HEAD, objects/, refs/), as
+    `a/b/`. Read from the disk: `git status` does not show a repository inside a folder of tracked files, nor a `.git`
+    it cannot make sense of, and it lists a bare repository as loose files that the noise rules would hide."""
     top, found = str(wt), []
     for folder, folders, files in os.walk(top, onerror=stop):
-        if folder != top and (".git" in folders or ".git" in files):
+        bare = "HEAD" in files and "objects" in folders and "refs" in folders
+        if folder != top and (".git" in folders or ".git" in files or bare):
             found.append(Path(os.path.relpath(folder, top)).as_posix() + "/")
             folders.clear()  # saving this folder saves what is inside it
         elif ".git" in folders:
@@ -327,6 +338,28 @@ def stash_losses(wt: Path, only_here: set, branch: str) -> tuple[list, list]:
     return losses, notes
 
 
+WORKTREE_REFS = ("refs/worktree/", "refs/bisect/", "refs/rewritten/")
+
+
+def ref_losses(wt: Path) -> list:
+    """Objects that only a ref of this worktree keeps. Those refs live in its git data, which the removal deletes."""
+    refs = [r for r in git(wt, "for-each-ref", "--format=%(refname) %(objectname)", *WORKTREE_REFS).split("\n") if r]
+    if not refs:
+        return []
+    names = [r.rsplit(" ", 1) for r in refs]  # (ref, object id); the name may hold a space
+    refs = [n for n, _ in names]
+    # --objects: the ref may point at a file, a tree or an annotated tag, not only at a commit
+    only_here = [o for o in git(wt, "rev-list", "--objects", *refs, "--not", "--branches", "--tags", "--remotes",
+                                "--").split("\n") if o]
+    if not only_here:
+        return []
+    # `git tag` refuses to overwrite: another worktree may already have saved its own `refs/worktree/kept`
+    save = " && ".join(f"git -C {q(wt)} tag {q('rescue/' + n.removeprefix('refs/') + '-' + o[:8])} {q(n)}"
+                       for n, o in names)
+    detail = counted(only_here, "object(s) that only ref(s) of this worktree reach") + f" ({', '.join(refs[:3])})"
+    return [loss("worktree-ref", detail, save)]
+
+
 def result(path, state: str, reason: str = "", losses=(), notes=()) -> dict:
     return {"path": str(path), "state": state, "reason": reason, "losses": list(losses), "notes": list(notes)}
 
@@ -358,6 +391,7 @@ def examine(path, base: str | None = None, noise: Noise = DEFAULT_NOISE) -> dict
         losses += found
         found, only_here, branch = commit_losses(wt, base)
         losses += found
+        losses += ref_losses(wt)
         found, more = stash_losses(wt, only_here, branch)
         losses += found
         notes += more
