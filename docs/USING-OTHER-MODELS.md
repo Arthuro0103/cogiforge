@@ -73,4 +73,10 @@ Whatever the model, the vault's central rule holds: **nothing is written about y
 say.** A smaller model is more likely to "fill in" your profile. Check `git diff vault/memory/` after
 each session, and refuse any line without your own quote.
 
+Before you hand a routine to a cheaper model, run a **read-only checker** that compares what the routine produces
+with the sources it came from. Run it on both models and compare the two results. When the checker cannot compare
+(a source is missing or unreadable, or nothing was found to check), it says `NOT_VERIFIED` and exits with code 3,
+never OK: a check that touched nothing is not a pass. `tools/repeat.py` and `tools/ask.py` (when it cannot read
+what it checks) follow the same convention.
+
 `[VERIFY: how well each non-Claude model follows the skills; I have not run them, so this guide makes no claim about quality, checked 2026-10-07]`
