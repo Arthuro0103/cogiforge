@@ -77,6 +77,7 @@ Body with the argument. The link goes here, in the middle:
 | does each citation (URL, arXiv id, DOI) exist and say what the text claims? (`NOT_VERIFIED` is never OK) | `python3 tools/citation.py <file.md>` (a quote of 5+ words on a line with a web link is also looked for, word for word, on that page) · `--no-network` · `--selftest` · `--quotes NOTE.md` (a quote against the vault file linked on its line) |
 | a verdict with a typed reason for "no value" (library for your own checks) | `python3 core/proof.py --selftest` |
 | background subagents that stopped without finishing (STOPPED is the alarm) | `python3 tools/agents_watch.py [--session <id>] [--min 10]` |
+| what a compacted Claude Code session had before: its compaction summaries, read as data (`NOT_VERIFIED` is never OK) | `python3 tools/compactions.py [--session <id>]` |
 | move the older dated lines of a memory file to an archive (plan first, `--apply` with the user's yes) | `python3 tools/cool.py memory/<file>.md --keep 40` |
 | does a new session still find what the memory says? (`--static` reads the disk; `--run` asks a model; `NOT_VERIFIED` is never OK) | `python3 tools/recall.py` · `python3 tools/recall.py --run "<cmd>" --log` |
 | memory lines gone stale (dead or moved path, aged file, `stale_after`, `superseded_by`; measures, never edits; `NOT_VERIFIED` is never OK) | `python3 tools/stale.py` · `--gate` · `--json` · `--threshold N` |
