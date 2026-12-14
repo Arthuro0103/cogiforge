@@ -104,6 +104,8 @@ def test_a_compaction_whose_summary_cannot_be_read_is_not_verified(tmp_path):
         "broken line": [user("a"), '{"isCompactSummary": true, "message": {'],
         "empty summary": [boundary(), summary("  ")],
         "boundary at the end": [user("a"), boundary()],
+        "broken summary after its boundary": [boundary(), '{"isCompactSummary": true, "message": {'],
+        "broken boundary at the end": [user("a"), '{"type": "system", "subtype": "compact_boundary", '],
         "boundary after boundary": [boundary(), boundary(), summary("kept")],
     }
     for name, entries in cases.items():
@@ -117,6 +119,18 @@ def test_control_characters_do_not_reach_the_output(tmp_path):
     write(tmp_path, [summary("a\x1b[2Jb‮c\r\nnext fake")])
     r = run(tmp_path)
     assert "| a[2Jbc\n| next fake\n" in r.stdout
+
+
+def test_the_header_is_cleaned_too(tmp_path):
+    write(tmp_path, [{**summary("s"), "timestamp": "2026\x1b[2J"}])
+    r = run(tmp_path)
+    assert r.returncode == 0 and "2026[2J" in r.stdout and "\x1b" not in r.stdout
+
+
+def test_every_line_separator_keeps_the_data_mark(tmp_path):
+    write(tmp_path, [summary("one\u2028two\x85three")])
+    r = run(tmp_path)
+    assert "| one\n| two\n| three\n" in r.stdout
 
 
 def test_the_default_root_follows_the_claude_config_dir(tmp_path):

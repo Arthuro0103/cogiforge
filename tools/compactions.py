@@ -81,7 +81,10 @@ def read_summaries(path: Path) -> tuple[list[dict], int]:
             try:
                 entry = json.loads(line)
             except (json.JSONDecodeError, RecursionError):
-                lost += marked
+                if '"isCompactSummary"' in line:  # this compaction is lost: do not count its boundary again
+                    lost, boundary = lost + 1, None
+                elif marked:  # a broken boundary is still a compaction, waiting for its summary
+                    lost, boundary = lost + (boundary is not None), {}
                 continue
             if not isinstance(entry, dict):
                 continue
